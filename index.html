@@ -2402,6 +2402,10 @@ const PAY_RULES = {
   ],
   schoolBonus: 5000,
   managerPay: 30000,
+  // 継続年数加算。1年continueで+10,000、以降1年ごとに+10,000。最大3年＝30,000。
+  // 報酬制度の資料の「③ 継続年数加算」。2026-12-02 まで手動調整で入れていたものを項目にした。
+  continuityPerYear: 10000,
+  continuityMaxYears: 3,
   // マネージャー認定は人が決める（条件が変わる運用のため自動判定にしない）。
   // 下記は「候補です」と表示するためだけの目安。
   managerHint: { minScore: 3.5, minHours: 60, requiresReferral: true },
@@ -2555,6 +2559,30 @@ function payHoursBreakdown(name) {
 }
 const PAY_FORECAST_FLOOR = { month: "2026-09", hours: 40 };
 
+// 継続年数加算。入会日（attrition.enrolledAt）から数える。手動調整ではなく独立した項目。
+// **反映は、1年を満了したあと最初に丸ごと該当する月から。日割りはしない。**
+// 式にすると「入会日の1年後が1日ならその月、月の途中なら翌月」。
+//   2025-12-01 入会 → 1年後 2026-12-01（1日）    → 2026年12月分から
+//   2025-12-25 入会 → 1年後 2026-12-25（月途中）→ 2027年1月分から
+// 入会日は名簿が正本（roster-sync が毎日上書きする）。直すなら名簿のほう。
+function payContinuityYears(name, monthKey) {
+  const ymd = enrolledAtOf(name);
+  if (!ymd) return 0;
+  const [ey, em, ed] = ymd.split("-").map(Number);
+  if (!ey || !em || !ed) return 0;
+  const key = monthKey || payMonthKey();
+  let years = 0;
+  for (let y = 1; y <= PAY_RULES.continuityMaxYears; y++) {
+    let ay = ey + y, am = em;
+    if (ed !== 1) { am += 1; if (am > 12) { am = 1; ay += 1; } }
+    if (key >= `${ay}-${String(am).padStart(2, "0")}`) years = y;
+  }
+  return years;
+}
+function payContinuityBonus(name, monthKey) {
+  return payContinuityYears(name, monthKey) * PAY_RULES.continuityPerYear;
+}
+
 // 最終金額を内訳付きで返す。内訳の合計がそのまま支給額になるようにしてある。
 function computePay(name) {
   const pi = payInfoOf(name);
@@ -2585,6 +2613,8 @@ function computePay(name) {
   }
   if (pi.school) lines.push({ label: "スクール受講加算", amount: PAY_RULES.schoolBonus });
   if (pi.isManager) lines.push({ label: "マネージャー報酬", amount: PAY_RULES.managerPay });
+  const contYears = payContinuityYears(name);
+  if (contYears) lines.push({ label: `継続年数加算（${contYears}年）`, amount: contYears * PAY_RULES.continuityPerYear });
   if (pi.adjust) lines.push({ label: "手動調整" + (pi.adjustNote ? `（${pi.adjustNote}）` : ""), amount: pi.adjust });
 
   return { payable: true, hours, lines, total: lines.reduce((s, l) => s + l.amount, 0) };
@@ -2681,7 +2711,7 @@ function renderCompensation() {
       <div class="pay-line"><span>組織運営（${alloc.orgHours}h）</span><span>${yen(alloc.orgAmount)}</span></div>
       <div class="pay-line" style="color:var(--muted)"><span>プロジェクト売上の合計</span><span>${yen(Math.round(alloc.pjAmount * PROJECT_BILLING_RATE))}（うち収益 ${yen(Math.round(alloc.pjAmount * (PROJECT_BILLING_RATE - 1)))}）</span></div>` : "";
     const detail = open ? `
-      <tr class="pay-detail"><td colspan="10">
+      <tr class="pay-detail"><td colspan="12">
         ${r.calc.lines.map(l => `<div class="pay-line"><span>${escapeHtml(l.label)}</span><span>${yen(l.amount)}</span></div>`).join("")}
         <div class="pay-line total"><span>合計</span><span>${yen(r.calc.total)}</span></div>
         ${allocHTML}
@@ -2689,6 +2719,7 @@ function renderCompensation() {
     return `
       <tr class="pay-row" onclick="togglePayDetail(${jsArg(r.name)})">
         ${cell(`${open ? "▲" : "▼"} ${escapeHtml(r.name)}${hint}`)}
+        ${cell(ymdSlash(enrolledAtOf(r.name)) || "—")}
         ${cell(r.calc.hours != null ? r.calc.hours + "h" : "—")}
         ${cell(alloc && alloc.pjTotal > 0 ? alloc.pjTotal + "h" : "")}
         ${cell(typeof pi.attendanceRate === "number" ? pi.attendanceRate + "%" : '<span style="color:var(--pink-text)">未入力</span>')}
@@ -2696,6 +2727,7 @@ function renderCompensation() {
         ${cell(pi.referral ? "有" : "")}
         ${cell(pi.school ? "○" : "")}
         ${cell(pi.isManager ? "○" : "")}
+        ${cell(payContinuityBonus(r.name) ? yen(payContinuityBonus(r.name)) : "")}
         ${cell(pi.adjust ? yen(pi.adjust) : "")}
         <td style="text-align:right;font-weight:700">${yen(r.calc.total)}
           <button class="btn editor-only" onclick="event.stopPropagation();editPayMember(${jsArg(r.name)})" style="font-size:10px;padding:2px 8px;margin-left:8px">編集</button>
@@ -2706,8 +2738,9 @@ function renderCompensation() {
   const unpaidRow = r => `
     <tr class="pay-row" style="color:var(--muted)">
       ${cell(escapeHtml(r.name))}
+      ${cell(ymdSlash(enrolledAtOf(r.name)) || "—")}
       ${cell(r.calc.hours != null ? r.calc.hours + "h" : "—")}
-      <td colspan="7">${escapeHtml(r.calc.reason)}</td>
+      <td colspan="8">${escapeHtml(r.calc.reason)}</td>
       <td style="text-align:right">${yen(0)}
         <button class="btn editor-only" onclick="editPayMember(${jsArg(r.name)})" style="font-size:10px;padding:2px 8px;margin-left:8px">編集</button>
       </td>
@@ -2726,7 +2759,7 @@ function renderCompensation() {
       <div style="overflow-x:auto">
         <table class="pay-table">
           <thead><tr>
-            <th>氏名</th><th>稼働</th><th>PJ稼働</th><th>出席率</th><th>360°</th><th>リファ</th><th>スクール</th><th>Mgr</th><th>調整</th><th style="text-align:right">最終金額</th>
+            <th>氏名</th><th>入会日</th><th>稼働</th><th>PJ稼働</th><th>出席率</th><th>360°</th><th>リファ</th><th>スクール</th><th>Mgr</th><th>継続</th><th>調整</th><th style="text-align:right">最終金額</th>
           </tr></thead>
           <tbody>${list.map(rowFn).join("")}</tbody>
         </table>
@@ -2889,6 +2922,7 @@ function parsePayBook(data) {
       score: at(h => h.includes("360") && !h.includes("加算")),
       school: at(h => h.includes("スクール")),
       managerPay: at(h => h.includes("マネージャー") && h.includes("報酬")),
+      continuity: at(h => h.includes("継続年数")),
       paidBefore: at(h => h.includes("修正前")),
       diff: at(h => h.includes("差額")),
     };
@@ -3003,8 +3037,9 @@ function renderPayBookView(snap) {
   const money = v => (typeof v === "number" && v !== 0 ? yen(v) : "");
   // 修正前との差額が入っているブックでは、その2列も並べる。
   const hasDiff = snap.rows.some(r => typeof r.paidBefore === "number" || typeof r.diff === "number");
+  const hasCont = snap.rows.some(r => typeof r.continuity === "number" && r.continuity !== 0);
   const head = ["担当者", "最終金額", "稼働時間", snap.attLabel, "出席率ペナ", "360°評価", "360°加算", "マネージャー"]
-    .concat(hasDiff ? ["修正前", "差額"] : []);
+    .concat(hasCont ? ["継続年数"] : []).concat(hasDiff ? ["修正前", "差額"] : []);
   const body = snap.rows.map(r => {
     const cells = [
       escapeHtml(r.name),
@@ -3015,7 +3050,7 @@ function renderPayBookView(snap) {
       typeof r.score === "number" ? r.score.toFixed(2) : "",
       money(r.scorePay),
       money(r.managerPay),
-    ].concat(hasDiff ? [
+    ].concat(hasCont ? [money(r.continuity)] : []).concat(hasDiff ? [
       typeof r.paidBefore === "number" ? yen(r.paidBefore) : "",
       typeof r.diff === "number" && r.diff !== 0
         ? `<span style="color:${r.diff > 0 ? "var(--accent)" : "var(--pink-text)"}">${yen(r.diff)}</span>` : "",
@@ -3145,10 +3180,12 @@ function payExcludedNames() {
 // 書き出したあとスプシ側で稼働時間や加算を直せるよう、最終金額は数値ではなく計算式で入れる。
 // 基本給も列として出す（隠れた定数があると、式の合計が何を足しているのか読めなくなるため）。
 // 列: A担当者 B最終金額 C稼働時間 D基本給 E稼働ペナ F出席率 G出席ペナ H360 I360加算
-//     Jスクール Kリファ Lマネ認定 Mマネ報酬 N手動調整 O理由 P業務内容
+//     Jスクール Kリファ Lマネ認定 Mマネ報酬 N継続年数加算 O手動調整 P理由 Q業務内容
+// **N継続年数加算は 2026-12 分から**（2026-12-02）。それまでは手動調整で入れていた。
+// 入会日から自動で出るので、スプシ側で消しても次の書き出しで戻る。
 function payRowFormula(rowNumber) {
   return `=IF(N(C${rowNumber})<${PAY_RULES.minPayableHours},0,` +
-    `N(D${rowNumber})+N(E${rowNumber})+N(G${rowNumber})+N(I${rowNumber})+N(J${rowNumber})+N(M${rowNumber})+N(N${rowNumber}))`;
+    `N(D${rowNumber})+N(E${rowNumber})+N(G${rowNumber})+N(I${rowNumber})+N(J${rowNumber})+N(M${rowNumber})+N(N${rowNumber})+N(O${rowNumber}))`;
 }
 // offset は、この表の上にさらに何行置かれるか（見出し行のぶん）。
 // 計算式は書き出し後のセル位置を指すので、ここを間違えると1行ずれた値を足してしまう。
@@ -3158,7 +3195,7 @@ function buildPaySheetRows(entries, offset) {
   const header = [
     "担当者", "最終金額", "稼働時間", "基本給", "稼働時間ペナルティ", "土曜定例出席率", "出席率ペナルティ",
     "360°評価", "360°評価加算額", "スクール受講加算", "リファ有無", "マネージャー認定", "マネージャー報酬",
-    "手動調整", "手動調整の理由", `${label}の業務内容`,
+    "継続年数加算", "手動調整", "手動調整の理由", `${label}の業務内容`,
   ];
   const rows = [header];
   for (const e of (entries || payEntries())) {
@@ -3179,13 +3216,14 @@ function buildPaySheetRows(entries, offset) {
       pi.referral ? "有" : "",
       pi.isManager ? "〇" : "",
       payLineAmount(c, "マネージャー報酬") || (pi.isManager ? PAY_RULES.managerPay : ""),
+      payLineAmount(c, "継続年数加算") || payContinuityBonus(e.name) || "",
       payLineAmount(c, "手動調整") || pi.adjust || "",
       pi.adjustNote || "",
       payWorkNote(e.name),
     ]);
   }
   const first = 2 + above, last = rows.length + above;
-  rows.push(["合計", `=SUM(B${first}:B${last})`, `=SUM(C${first}:C${last})`, "", "", "", "", "", "", "", "", "", "", "", "", ""]);
+  rows.push(["合計", `=SUM(B${first}:B${last})`, `=SUM(C${first}:C${last})`, "", "", "", "", "", "", "", "", "", "", "", "", "", ""]);
   return rows;
 }
 // 支給対象外の行にも内訳を出すための、computePay と同じ判定。
